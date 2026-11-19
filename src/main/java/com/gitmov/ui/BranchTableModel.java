@@ -37,7 +37,7 @@ public final class BranchTableModel extends AbstractTableModel {
             case 1: return row.getRef().getName();
             case 2: return row.getStatus();
             case 3: return row.getAttempts();
-            case 4: return row.getToolTrackedFiles().isEmpty() ? "" : String.join(", ", row.getToolTrackedFiles());
+            case 4: return row.getToolTrackedDisplayFiles().isEmpty() ? "" : String.join(", ", row.getToolTrackedDisplayFiles());
             default: return row.getMessage();
         }
     }

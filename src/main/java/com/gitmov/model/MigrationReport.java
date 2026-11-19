@@ -20,5 +20,9 @@ public final class MigrationReport {
     public synchronized void clearEvents() {
         events.clear();
     }
+    public synchronized void restoreEvents(Iterable<String> restored) {
+        events.clear();
+        if (restored != null) for (String event : restored) if (event != null) events.add(event);
+    }
     public Instant getStartedAt() { return startedAt; }
 }

@@ -30,6 +30,42 @@ public final class WorkspaceManager {
         mirror = runRoot.resolve("mirror.git");
         Files.createDirectories(runRoot.resolve("worktrees"));
         Files.createDirectories(runRoot.resolve("backups"));
+        worktrees.clear();
+    }
+
+    public void attachRunDirectory(Path existingRunRoot) throws IOException {
+        if (existingRunRoot == null) throw new IOException("工作空间目录不能为空");
+        Path root = existingRunRoot.toAbsolutePath().normalize();
+        Path existingMirror = root.resolve("mirror.git");
+        if (!Files.isDirectory(root) || !Files.isDirectory(existingMirror)) {
+            throw new IOException("所选目录不是有效的 gitmov 工作空间（缺少 mirror.git）: " + root);
+        }
+        com.gitmov.model.GitResult bare = runner.run(java.util.Arrays.asList("--git-dir",
+                existingMirror.toString(), "rev-parse", "--is-bare-repository"), null, null);
+        if (!bare.isSuccess() || !"true".equalsIgnoreCase(bare.getStdout().trim())) {
+            throw new IOException("工作空间中的 mirror.git 不是 bare 仓库: " + existingMirror);
+        }
+        Files.createDirectories(root.resolve("worktrees"));
+        Files.createDirectories(root.resolve("backups"));
+        runRoot = root;
+        mirror = existingMirror;
+        worktrees.clear();
+    }
+
+    public void registerWorktree(BranchWorktree worktree) throws IOException {
+        if (worktree == null || worktree.getPath() == null) return;
+        Path path = worktree.getPath().toAbsolutePath().normalize();
+        Path worktreeRoot = runRoot.resolve("worktrees").toAbsolutePath().normalize();
+        if (!path.startsWith(worktreeRoot) || !Files.isDirectory(path)) {
+            throw new IOException("引用工作区不存在或不在当前工作空间内: " + path);
+        }
+        com.gitmov.model.GitResult valid = runner.run(java.util.Arrays.asList("-C", path.toString(),
+                "rev-parse", "--is-inside-work-tree"), null, null);
+        if (!valid.isSuccess() || !"true".equalsIgnoreCase(valid.getStdout().trim())) {
+            throw new IOException("引用工作区无效: " + path);
+        }
+        worktree.setPath(path);
+        worktrees.put(key(worktree.getRef()), worktree);
     }
 
     public Path getRunRoot() { return runRoot; }
@@ -58,6 +94,10 @@ public final class WorkspaceManager {
     }
 
     public BranchWorktree getWorktree(String branch) { return worktrees.get("BRANCH:" + branch); }
+
+    public Path expectedWorktreePath(RefInfo ref) {
+        return runRoot.resolve("worktrees").resolve(ref.getType().name().toLowerCase() + "-" + safeName(ref.getName()));
+    }
 
     private static String key(RefInfo ref) {
         return ref.getType().name() + ":" + ref.getName();

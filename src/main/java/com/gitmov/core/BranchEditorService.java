@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 
 public final class BranchEditorService {
     private final GitCommandRunner runner;
@@ -79,7 +80,8 @@ public final class BranchEditorService {
         }
         Files.write(file, body);
         markChanged(branch, "已保存 " + relative(branch, file));
-        branch.recordToolWorkingSnapshot(relative(branch, file), body);
+        branch.recordToolWorkingFile(relative(branch, file), file);
+        persistState();
     }
 
     public void delete(BranchWorktree branch, Path path) throws IOException {
@@ -89,6 +91,7 @@ public final class BranchEditorService {
         collectDeletedFiles(branch, path);
         deleteRecursive(path);
         markChanged(branch, "已删除 " + relative(branch, path));
+        persistState();
     }
 
     public String diff(BranchWorktree branch) {
@@ -99,29 +102,42 @@ public final class BranchEditorService {
 
     public MergePreview previewMergeFile(BranchWorktree target, BranchWorktree source, String path) throws IOException {
         BranchWorktree.ToolFileChange change = source.getToolFileChanges().get(path);
-        if (change == null || change.getBase() == null || change.getModified() == null) return null;
-        byte[] baseBytes = change.getBase();
-        byte[] sourceBytes = change.getModified();
+        if (change == null || change.getBaseObjectId() == null) return null;
         Path targetFile = target.getPath().resolve(path).normalize();
         ensureInside(target, targetFile);
         GitResult tracked = runner.run(java.util.Arrays.asList("-C", target.getPath().toString(), "cat-file", "-e", "HEAD:" + path), null, null);
         if (!tracked.isSuccess()) return null;
         if (Files.isSymbolicLink(targetFile) || !Files.isRegularFile(targetFile, LinkOption.NOFOLLOW_LINKS)) return null;
-        byte[] targetBytes = Files.readAllBytes(targetFile);
-        if (containsNul(baseBytes) || containsNul(sourceBytes) || containsNul(targetBytes)) return null;
-        Charset encoding = chooseCharset(targetBytes);
-        Charset sourceEncoding = chooseCharset(sourceBytes);
-        String base = new String(baseBytes, stripBom(baseBytes), baseBytes.length - stripBom(baseBytes), chooseCharset(baseBytes));
-        String changed = new String(sourceBytes, stripBom(sourceBytes), sourceBytes.length - stripBom(sourceBytes), sourceEncoding);
-        String current = new String(targetBytes, stripBom(targetBytes), targetBytes.length - stripBom(targetBytes), encoding);
-        boolean targetBom = stripBom(targetBytes) == 3;
-        if (base.equals(changed)) return null;
-        String targetLineEnding = current.contains("\r\n") ? "\r\n" : "\n";
+        GitResult currentHash = runner.run(java.util.Arrays.asList("-C", target.getPath().toString(),
+                "hash-object", "--", targetFile.toString()), null, null);
+        if (!currentHash.isSuccess()) throw new IOException("读取目标文件标识失败 " + path + ": " + currentHash.combinedOutput());
+        boolean targetMatchesBase = change.getBaseObjectId().equals(currentHash.getStdout().trim());
+        if (change.getOperation() == BranchWorktree.ChangeOperation.DELETE) {
+            return MergePreview.deletion(path, target, targetFile, !targetMatchesBase);
+        }
+        if (change.getModifiedObjectId() == null
+                || change.getBaseObjectId().equals(change.getModifiedObjectId())) return null;
         Path tempDir = Files.createTempDirectory("gitmov-merge-");
         try {
             Path currentFile = tempDir.resolve("current.txt");
             Path baseFile = tempDir.resolve("base.txt");
             Path changedFile = tempDir.resolve("changed.txt");
+            streamBlob(source, change.getBaseObjectId(), baseFile);
+            streamBlob(source, change.getModifiedObjectId(), changedFile);
+            ensureMergeFileSize(targetFile, path);
+            ensureMergeFileSize(baseFile, path);
+            ensureMergeFileSize(changedFile, path);
+            byte[] targetBytes = Files.readAllBytes(targetFile);
+            byte[] baseBytes = Files.readAllBytes(baseFile);
+            byte[] sourceBytes = Files.readAllBytes(changedFile);
+            if (containsNul(baseBytes) || containsNul(sourceBytes) || containsNul(targetBytes)) return null;
+            Charset encoding = chooseCharset(targetBytes);
+            Charset sourceEncoding = chooseCharset(sourceBytes);
+            String base = new String(baseBytes, stripBom(baseBytes), baseBytes.length - stripBom(baseBytes), chooseCharset(baseBytes));
+            String changed = new String(sourceBytes, stripBom(sourceBytes), sourceBytes.length - stripBom(sourceBytes), sourceEncoding);
+            String current = new String(targetBytes, stripBom(targetBytes), targetBytes.length - stripBom(targetBytes), encoding);
+            boolean targetBom = stripBom(targetBytes) == 3;
+            String targetLineEnding = current.contains("\r\n") ? "\r\n" : "\n";
             Files.write(currentFile, normalizeLineEndings(current).getBytes(StandardCharsets.UTF_8));
             Files.write(baseFile, normalizeLineEndings(base).getBytes(StandardCharsets.UTF_8));
             Files.write(changedFile, normalizeLineEndings(changed).getBytes(StandardCharsets.UTF_8));
@@ -132,18 +148,131 @@ public final class BranchEditorService {
             }
             String merged = new String(merge.getStdout(), StandardCharsets.UTF_8).replace("\n", targetLineEnding);
             return new MergePreview(path, base, current, changed, merged, merge.getExitCode() == 1, encoding, targetBom,
-                    target, targetFile);
+                    target, targetFile, BranchWorktree.ChangeOperation.MODIFY, null);
         } finally {
             deleteTemporaryTree(tempDir);
         }
     }
 
+    public List<MergePreview> previewMergeFiles(BranchWorktree target, BranchWorktree source,
+                                                List<String> paths) throws IOException {
+        Map<String, ObjectMetadata> targetTree = new java.util.LinkedHashMap<String, ObjectMetadata>();
+        java.util.Set<String> worktreeChanges = new java.util.HashSet<String>();
+        for (List<String> batch : pathBatches(paths)) {
+            List<String> command = new ArrayList<String>();
+            command.add("-C"); command.add(target.getPath().toString()); command.add("ls-tree");
+            command.add("-z"); command.add("--full-tree"); command.add("HEAD"); command.add("--");
+            for (String path : batch) command.add(":(literal)" + path);
+            GitBytesResult tree = runner.runBytes(command, null, null);
+            if (!tree.isSuccess()) throw new IOException("批量读取目标分支文件元数据失败: " + tree.getStderr());
+            parseTreeMetadata(tree.getStdout(), targetTree);
+
+            List<String> diffCommand = new ArrayList<String>();
+            diffCommand.add("-C"); diffCommand.add(target.getPath().toString()); diffCommand.add("diff");
+            diffCommand.add("--name-only"); diffCommand.add("-z"); diffCommand.add("HEAD"); diffCommand.add("--");
+            for (String path : batch) diffCommand.add(":(literal)" + path);
+            GitBytesResult diff = runner.runBytes(diffCommand, null, null);
+            if (!diff.isSuccess()) throw new IOException("批量检查目标文件修改失败: " + diff.getStderr());
+            for (String changed : zeroSeparatedPaths(diff.getStdout())) worktreeChanges.add(changed);
+        }
+
+        List<MergePreview> previews = new ArrayList<MergePreview>();
+        for (String path : paths) {
+            BranchWorktree.ToolFileChange change = source.getToolFileChanges().get(path);
+            ObjectMetadata targetFileMetadata = targetTree.get(path);
+            if (change == null || targetFileMetadata == null || change.getBaseObjectId() == null) continue;
+            Path file = target.getPath().resolve(path).normalize();
+            ensureInside(target, file);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(file)) continue;
+
+            if (change.getOperation() == BranchWorktree.ChangeOperation.DELETE) {
+                if (!Files.exists(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                boolean changed = !change.getBaseObjectId().equals(targetFileMetadata.objectId)
+                        || (worktreeChanges.contains(path)
+                        && !targetFileMetadata.objectId.equals(gitBlobId(file, targetFileMetadata.objectId)));
+                previews.add(MergePreview.deletion(path, target, file, changed));
+                continue;
+            }
+            if (change.getModifiedObjectId() == null
+                    || change.getBaseObjectId().equals(change.getModifiedObjectId())) continue;
+
+            boolean targetMatchesBase = change.getBaseObjectId().equals(targetFileMetadata.objectId)
+                    && (!worktreeChanges.contains(path)
+                    || targetFileMetadata.objectId.equals(gitBlobId(file, targetFileMetadata.objectId)));
+            if (targetMatchesBase) {
+                previews.add(MergePreview.directApply(path, target, file, change.getModifiedObjectId()));
+            } else {
+                MergePreview preview = previewMergeFile(target, source, path);
+                if (preview != null) previews.add(preview);
+            }
+        }
+        return previews;
+    }
+
     public void applyMerge(BranchWorktree target, MergePreview preview, String content) throws IOException {
-        if (preview == null || preview.target != target) throw new IOException("合入预览无效");
-        backup(target, preview.targetFile);
-        byte[] bytes = encode(content, preview.charset, preview.targetBom);
-        Files.write(preview.targetFile, bytes);
-        target.recordToolWorkingSnapshot(preview.path, bytes);
+        applyMergeBatch(target, java.util.Collections.singletonList(preview),
+                java.util.Collections.singletonList(content));
+    }
+
+    public void applyMergeBatch(BranchWorktree target, List<MergePreview> previews,
+                                List<String> contents) throws IOException {
+        if (previews == null || contents == null || previews.size() != contents.size()) {
+            throw new IOException("合入预览和内容数量不一致");
+        }
+        List<MergePreview> direct = new ArrayList<MergePreview>();
+        List<Path> temporary = new ArrayList<Path>();
+        List<String> objectIds = new ArrayList<String>();
+        List<Path> destinations = new ArrayList<Path>();
+        try {
+            for (int index = 0; index < previews.size(); index++) {
+                MergePreview preview = previews.get(index);
+                if (preview == null || preview.target != target) throw new IOException("合入预览无效");
+                backup(target, preview.targetFile);
+                if (preview.directBlobId != null) {
+                    Path parent = preview.targetFile.getParent();
+                    Files.createDirectories(parent);
+                    Path temp = Files.createTempFile(parent, ".gitmov-apply-", ".tmp");
+                    direct.add(preview);
+                    temporary.add(temp);
+                    objectIds.add(preview.directBlobId);
+                    destinations.add(preview.targetFile);
+                    continue;
+                }
+                applyPreview(target, preview, contents.get(index));
+            }
+
+            if (!objectIds.isEmpty()) {
+                GitResult streamed = runner.runBlobsToFiles(target.getPath(), objectIds, temporary);
+                if (!streamed.isSuccess()) throw new IOException("批量应用 Git 文件对象失败: " + streamed.combinedOutput());
+                for (int i = 0; i < direct.size(); i++) {
+                    MergePreview preview = direct.get(i);
+                    Path output = temporary.get(i);
+                    try {
+                        Files.move(output, destinations.get(i), StandardCopyOption.REPLACE_EXISTING,
+                                StandardCopyOption.ATOMIC_MOVE);
+                    } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                        Files.move(output, destinations.get(i), StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    target.recordToolWorkingFile(preview.path, preview.targetFile);
+                    branchMarkChanged(target, preview.path);
+                }
+            }
+            persistState();
+        } finally {
+            for (Path path : temporary) Files.deleteIfExists(path);
+        }
+    }
+
+    private void applyPreview(BranchWorktree target, MergePreview preview, String content) throws IOException {
+        if (preview.isDeletion()) {
+            Files.deleteIfExists(preview.targetFile);
+            removeEmptyParents(target.getPath(), preview.targetFile.getParent());
+            target.recordToolWorkingDeletion(preview.path);
+        } else {
+            byte[] bytes = encode(content, preview.charset, preview.targetBom);
+            Files.write(preview.targetFile, bytes);
+            target.recordToolWorkingFile(preview.path, preview.targetFile);
+        }
         branchMarkChanged(target, preview.path);
     }
 
@@ -194,14 +323,26 @@ public final class BranchEditorService {
     public static final class MergePreview {
         private final String path; private final String base; private final String targetContent; private final String sourceContent;
         private final String mergedContent; private final boolean conflict; private final Charset charset; private final boolean targetBom;
-        private final BranchWorktree target; private final Path targetFile;
+        private final BranchWorktree target; private final Path targetFile; private final BranchWorktree.ChangeOperation operation;
+        private final String directBlobId;
         private MergePreview(String path, String base, String targetContent, String sourceContent, String mergedContent,
-                             boolean conflict, Charset charset, boolean targetBom, BranchWorktree target, Path targetFile) {
+                             boolean conflict, Charset charset, boolean targetBom, BranchWorktree target, Path targetFile,
+                             BranchWorktree.ChangeOperation operation, String directBlobId) {
             this.path = path; this.base = base; this.targetContent = targetContent; this.sourceContent = sourceContent;
-            this.mergedContent = mergedContent; this.conflict = conflict; this.charset = charset; this.targetBom = targetBom; this.target = target; this.targetFile = targetFile;
+            this.mergedContent = mergedContent; this.conflict = conflict; this.charset = charset; this.targetBom = targetBom;
+            this.target = target; this.targetFile = targetFile; this.operation = operation; this.directBlobId = directBlobId;
+        }
+        private static MergePreview deletion(String path, BranchWorktree target, Path targetFile, boolean conflict) {
+            return new MergePreview(path, "源修改前存在该文件", "目标当前文件", "删除该文件", "", conflict,
+                    StandardCharsets.UTF_8, false, target, targetFile, BranchWorktree.ChangeOperation.DELETE, null);
+        }
+        private static MergePreview directApply(String path, BranchWorktree target, Path targetFile, String blobId) {
+            return new MergePreview(path, "", "", "", "", false, StandardCharsets.UTF_8, false,
+                    target, targetFile, BranchWorktree.ChangeOperation.MODIFY, blobId);
         }
         public String getPath() { return path; } public String getBase() { return base; } public String getTargetContent() { return targetContent; }
         public String getSourceContent() { return sourceContent; } public String getMergedContent() { return mergedContent; } public boolean hasConflict() { return conflict; }
+        public boolean isDeletion() { return operation == BranchWorktree.ChangeOperation.DELETE; }
     }
 
     public void commit(BranchWorktree branch, String message, String authorName, String authorEmail)
@@ -212,7 +353,7 @@ public final class BranchEditorService {
     public void commit(BranchWorktree branch, String message, String authorName, String authorEmail,
                        CommitProgressListener progress) throws IOException {
         if (message == null || message.trim().isEmpty()) throw new IOException("提交信息不能为空");
-        java.util.Map<String, byte[]> snapshots = branch.getToolWorkingSnapshots();
+        java.util.Map<String, BranchWorktree.ToolWorkingSnapshot> snapshots = branch.getToolWorkingSnapshots();
         List<String> paths = new ArrayList<String>(snapshots.keySet());
         if (paths.isEmpty()) throw new IOException("没有通过工具编辑或删除的文件可提交");
         checkCancelled();
@@ -226,7 +367,7 @@ public final class BranchEditorService {
         if (staged.getExitCode() == 1) throw new IOException("检测到非工具暂存内容。请先自行处理并取消暂存后再提交；为避免混入，本工具未继续提交");
         if (!staged.isSuccess()) throw new IOException("检查暂存区失败: " + staged.combinedOutput());
         String original = branch.getOriginalCommit() == null ? before : branch.getOriginalCommit();
-        reportProgress(progress, "批量读取原始版本文件", 0, paths.size(), true);
+        reportProgress(progress, "读取原始版本文件元数据", 0, paths.size(), true);
         RevisionSnapshot base = readRevisionSnapshot(branch, original, paths);
         checkCancelled();
         Path temporaryIndex = Files.createTempFile("gitmov-index-", ".idx");
@@ -261,7 +402,13 @@ public final class BranchEditorService {
             String after = head.getStdout().trim();
             if (before.equals(after)) throw new IOException("没有生成新提交；工具记录的文件可能没有实际变化");
             RevisionSnapshot committed = readRevisionSnapshot(branch, after, paths);
-            for (String path : paths) branch.recordToolFileChange(path, base.contents.get(path), committed.contents.get(path));
+            for (String path : paths) {
+                ObjectMetadata oldFile = base.files.get(path);
+                ObjectMetadata newFile = committed.files.get(path);
+                branch.recordToolFileChange(path,
+                        oldFile == null ? null : oldFile.objectId, oldFile == null ? null : oldFile.mode,
+                        newFile == null ? null : newFile.objectId, newFile == null ? null : newFile.mode);
+            }
             GitResult resetIndex = runner.run(java.util.Arrays.asList("-C", branch.getPath().toString(), "reset", "--mixed", "HEAD"), null, null);
             if (!resetIndex.isSuccess()) throw new IOException("提交成功，但刷新暂存区失败: " + resetIndex.combinedOutput());
             branch.clearToolModifiedFiles();
@@ -275,6 +422,7 @@ public final class BranchEditorService {
                 branch.setMessage("本地提交完成，等待重试");
             }
             branch.setStatus(RefStatus.COMMITTED_PENDING_RETRY);
+            persistState();
             reportProgress(progress, "提交完成", paths.size(), paths.size(), false);
         } finally {
             Files.deleteIfExists(temporaryIndex);
@@ -282,16 +430,17 @@ public final class BranchEditorService {
     }
 
     private void verifyToolSnapshots(BranchWorktree branch, List<String> paths,
-                                     java.util.Map<String, byte[]> snapshots) throws IOException {
+                                     java.util.Map<String, BranchWorktree.ToolWorkingSnapshot> snapshots) throws IOException {
         for (String path : paths) {
             checkCancelled();
             Path file = branch.getPath().resolve(path).normalize();
             ensureInside(branch, file);
-            byte[] expected = snapshots.get(path);
-            if (expected == null) {
+            BranchWorktree.ToolWorkingSnapshot expected = snapshots.get(path);
+            if (expected == null || expected.getOperation() == BranchWorktree.ChangeOperation.DELETE) {
                 if (Files.exists(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("文件已在工具保存后被其他方式创建，拒绝提交: " + path);
             } else if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
-                    || !java.util.Arrays.equals(expected, Files.readAllBytes(file))) {
+                    || Files.size(file) != expected.getSize()
+                    || !expected.getSha256().equals(BranchWorktree.sha256(file))) {
                 throw new IOException("文件内容已在工具保存后发生变化，请重新保存后再提交: " + path);
             }
         }
@@ -321,13 +470,21 @@ public final class BranchEditorService {
                 "rev-parse", revision + "^{commit}"), null, null);
         checkCancelled();
         if (!commit.isSuccess()) throw new IOException("原始引用没有可读取的提交对象: " + commit.combinedOutput());
-        GitBytesResult tree = runner.runBytes(java.util.Arrays.asList("-C", branch.getPath().toString(),
-                "ls-tree", "-r", "-z", "--full-tree", commit.getStdout().trim()), null, null);
-        checkCancelled();
-        if (!tree.isSuccess()) throw new IOException("读取原始提交文件树失败: " + tree.getStderr());
-        java.util.Map<String, String> ids = new java.util.LinkedHashMap<String, String>();
-        java.util.Map<String, String> modes = new java.util.LinkedHashMap<String, String>();
-        byte[] data = tree.getStdout();
+        java.util.Map<String, ObjectMetadata> files = new java.util.LinkedHashMap<String, ObjectMetadata>();
+        for (List<String> batch : pathBatches(paths)) {
+            checkCancelled();
+            List<String> command = new ArrayList<String>();
+            command.add("-C"); command.add(branch.getPath().toString()); command.add("ls-tree");
+            command.add("-z"); command.add("--full-tree"); command.add(commit.getStdout().trim()); command.add("--");
+            for (String path : batch) command.add(":(literal)" + path);
+            GitBytesResult tree = runner.runBytes(command, null, null);
+            if (!tree.isSuccess()) throw new IOException("读取提交文件元数据失败: " + tree.getStderr());
+            parseTreeMetadata(tree.getStdout(), files);
+        }
+        return new RevisionSnapshot(files);
+    }
+
+    private static void parseTreeMetadata(byte[] data, java.util.Map<String, ObjectMetadata> files) {
         int start = 0;
         for (int end = 0; end <= data.length; end++) {
             if (end != data.length && data[end] != 0) continue;
@@ -336,70 +493,12 @@ public final class BranchEditorService {
                 int tab = record.indexOf('\t');
                 if (tab > 0) {
                     String[] fields = record.substring(0, tab).split(" ");
-                    if (fields.length >= 3) {
-                        String path = record.substring(tab + 1);
-                        ids.put(path, fields[2]);
-                        modes.put(path, fields[0]);
-                    }
+                    if (fields.length >= 3) files.put(record.substring(tab + 1),
+                            new ObjectMetadata(fields[2], fields[0]));
                 }
             }
             start = end + 1;
         }
-        List<String> foundPaths = new ArrayList<String>();
-        List<String> objectIds = new ArrayList<String>();
-        for (String path : paths) {
-            String id = ids.get(path);
-            if (id != null) { foundPaths.add(path); objectIds.add(id); }
-        }
-        return new RevisionSnapshot(readObjects(branch, foundPaths, objectIds), modes);
-    }
-
-    private java.util.Map<String, byte[]> readObjects(BranchWorktree branch, java.util.Map<String, String> objectIds) throws IOException {
-        List<String> paths = new ArrayList<String>();
-        List<String> ids = new ArrayList<String>();
-        for (java.util.Map.Entry<String, String> entry : objectIds.entrySet()) {
-            paths.add(entry.getKey());
-            ids.add(entry.getValue());
-        }
-        return readObjects(branch, paths, ids);
-    }
-
-    private java.util.Map<String, byte[]> readObjects(BranchWorktree branch, List<String> paths, List<String> objectIds) throws IOException {
-        java.util.Map<String, byte[]> result = new java.util.LinkedHashMap<String, byte[]>();
-        if (objectIds.isEmpty()) return result;
-        checkCancelled();
-        java.io.ByteArrayOutputStream request = new java.io.ByteArrayOutputStream();
-        for (String id : objectIds) {
-            request.write(id.getBytes(StandardCharsets.US_ASCII));
-            request.write('\n');
-        }
-        GitBytesResult batch = runner.runBytes(java.util.Arrays.asList("-C", branch.getPath().toString(), "cat-file", "--batch"),
-                null, null, null, request.toByteArray());
-        checkCancelled();
-        if (!batch.isSuccess()) throw new IOException("批量读取 Git 对象失败: " + batch.getStderr());
-        byte[] output = batch.getStdout();
-        int cursor = 0;
-        for (int i = 0; i < objectIds.size(); i++) {
-            int lineEnd = indexOf(output, (byte) '\n', cursor);
-            if (lineEnd < 0) throw new IOException("Git 批量对象响应格式错误");
-            String header = new String(output, cursor, lineEnd - cursor, StandardCharsets.US_ASCII);
-            String[] fields = header.split(" ");
-            if (fields.length < 3 || "missing".equals(fields[1])) throw new IOException("Git 对象不存在: " + objectIds.get(i));
-            int size;
-            try { size = Integer.parseInt(fields[2]); }
-            catch (NumberFormatException e) { throw new IOException("Git 对象大小无效: " + header, e); }
-            int bodyStart = lineEnd + 1;
-            if (size < 0 || bodyStart + size > output.length) throw new IOException("Git 批量对象内容不完整");
-            result.put(paths.get(i), java.util.Arrays.copyOfRange(output, bodyStart, bodyStart + size));
-            cursor = bodyStart + size;
-            if (cursor < output.length && output[cursor] == '\n') cursor++;
-        }
-        return result;
-    }
-
-    private static int indexOf(byte[] data, byte value, int start) {
-        for (int i = start; i < data.length; i++) if (data[i] == value) return i;
-        return -1;
     }
 
     private static void checkCancelled() throws IOException {
@@ -412,60 +511,59 @@ public final class BranchEditorService {
     }
 
     private static final class RevisionSnapshot {
-        private final java.util.Map<String, byte[]> contents;
-        private final java.util.Map<String, String> modes;
-        private RevisionSnapshot(java.util.Map<String, byte[]> contents, java.util.Map<String, String> modes) {
-            this.contents = contents;
-            this.modes = modes;
-        }
+        private final java.util.Map<String, ObjectMetadata> files;
+        private RevisionSnapshot(java.util.Map<String, ObjectMetadata> files) { this.files = files; }
+    }
+
+    private static final class ObjectMetadata {
+        private final String objectId;
+        private final String mode;
+        private ObjectMetadata(String objectId, String mode) { this.objectId = objectId; this.mode = mode; }
     }
 
     public interface CommitProgressListener {
         void onProgress(String message, int completed, int total, boolean cancellable);
     }
 
-    private String fileMode(BranchWorktree branch, String path) {
-        GitResult result = runner.run(java.util.Arrays.asList("-C", branch.getPath().toString(), "ls-files", "--stage", "--", path), null, null);
-        if (result.isSuccess() && !result.getStdout().trim().isEmpty()) {
-            String[] fields = result.getStdout().trim().split("[ \t]+");
-            if (fields.length > 0 && ("100644".equals(fields[0]) || "100755".equals(fields[0]))) return fields[0];
-        }
-        return "100644";
-    }
-
     public String diffCommittedFile(BranchWorktree branch, String path) {
         BranchWorktree.ToolFileChange change = branch.getToolFileChanges().get(path);
         if (change == null) return "没有已提交的工具修改";
-        return diffBytes(change.getBase(), change.getModified());
+        Path directory = null;
+        try {
+            directory = Files.createTempDirectory("gitmov-diff-");
+            Path oldFile = directory.resolve("base");
+            Path newFile = directory.resolve("tool");
+            Path output = directory.resolve("diff.txt");
+            if (change.getBaseObjectId() == null) Files.createFile(oldFile);
+            else streamBlob(branch, change.getBaseObjectId(), oldFile);
+            if (change.getModifiedObjectId() == null) Files.createFile(newFile);
+            else streamBlob(branch, change.getModifiedObjectId(), newFile);
+            GitResult result = runner.runToFile(java.util.Arrays.asList("diff", "--no-index", "--no-ext-diff",
+                    "--binary", "--", oldFile.toString(), newFile.toString()), null, null, null, output);
+            if (result.getExitCode() > 1) return result.getStderr();
+            return readLimitedText(output, 4L * 1024L * 1024L);
+        } catch (IOException e) {
+            return "Diff 生成失败: " + e.getMessage();
+        } finally {
+            if (directory != null) try { deleteTemporaryTree(directory); } catch (IOException ignored) { }
+        }
     }
 
     public String diffToolFile(BranchWorktree branch, String path) {
         if (branch.getToolFileChanges().containsKey(path)) return diffCommittedFile(branch, path);
-        GitResult result = runner.run(java.util.Arrays.asList("-C", branch.getPath().toString(),
-                "diff", "--no-ext-diff", "--binary", "HEAD", "--", path), null, null);
-        return result.combinedOutput();
-    }
-
-    private byte[] readRevisionFile(BranchWorktree branch, String revision, String path) {
-        GitResult resolved = runner.run(java.util.Arrays.asList("-C", branch.getPath().toString(), "rev-parse", revision + "^{commit}"), null, null);
-        if (!resolved.isSuccess()) return null;
-        GitBytesResult result = runner.runBytes(java.util.Arrays.asList("-C", branch.getPath().toString(), "show", resolved.getStdout().trim() + ":" + path), null, null);
-        return result.isSuccess() ? result.getStdout() : null;
-    }
-
-    private String diffBytes(byte[] base, byte[] modified) {
+        Path output = null;
         try {
-            Path directory = Files.createTempDirectory("gitmov-diff-");
-            try {
-                Path oldFile = directory.resolve("base");
-                Path newFile = directory.resolve("tool");
-                if (base != null) Files.write(oldFile, base); else Files.createFile(oldFile);
-                if (modified != null) Files.write(newFile, modified); else Files.createFile(newFile);
-                GitResult result = runner.run(java.util.Arrays.asList("diff", "--no-index", "--no-ext-diff", "--", oldFile.toString(), newFile.toString()), null, null);
-                if (result.getExitCode() > 1) return result.getStderr();
-                return result.getStdout();
-            } finally { deleteTemporaryTree(directory); }
-        } catch (IOException e) { return "Diff 生成失败: " + e.getMessage(); }
+            output = Files.createTempFile("gitmov-working-diff-", ".txt");
+            GitResult result = runner.runToFile(java.util.Arrays.asList("-C", branch.getPath().toString(),
+                    "diff", "--no-ext-diff", "--binary", "HEAD", "--", ":(literal)" + path),
+                    null, null, null, output);
+            if (result.getExitCode() > 1) return result.getStderr();
+            return readLimitedText(output, 4L * 1024L * 1024L);
+        } catch (IOException e) {
+            return "Diff 生成失败: " + e.getMessage();
+        } finally {
+            if (output != null) try { Files.deleteIfExists(output); } catch (IOException ignored) { }
+        }
     }
 
     private void markChanged(BranchWorktree branch, String message) {
@@ -479,12 +577,85 @@ public final class BranchEditorService {
                 java.util.Iterator<Path> iterator = stream.iterator();
                 while (iterator.hasNext()) {
                     Path item = iterator.next();
-                    if (Files.isRegularFile(item, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(item)) branch.recordToolWorkingSnapshot(relative(branch, item), null);
+                    if (Files.isRegularFile(item, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(item)) branch.recordToolWorkingDeletion(relative(branch, item));
                 }
             }
         } else {
-            branch.recordToolWorkingSnapshot(relative(branch, path), null);
+            branch.recordToolWorkingDeletion(relative(branch, path));
         }
+    }
+
+    private void streamBlob(BranchWorktree branch, String objectId, Path destination) throws IOException {
+        GitResult result = runner.runToFile(java.util.Arrays.asList("-C", branch.getPath().toString(),
+                "cat-file", "blob", objectId), null, null, null, destination);
+        if (!result.isSuccess()) throw new IOException("读取 Git 文件对象失败 " + objectId + ": " + result.getStderr());
+    }
+
+    private static String gitBlobId(Path file, String expectedObjectId) throws IOException {
+        try {
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance(
+                    expectedObjectId != null && expectedObjectId.length() == 64 ? "SHA-256" : "SHA-1");
+            long size = Files.size(file);
+            digest.update(("blob " + size + "\0").getBytes(StandardCharsets.US_ASCII));
+            try (java.io.InputStream input = Files.newInputStream(file)) {
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = input.read(buffer)) >= 0) digest.update(buffer, 0, read);
+            }
+            StringBuilder id = new StringBuilder(40);
+            for (byte value : digest.digest()) id.append(String.format("%02x", value & 0xff));
+            return id.toString();
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static List<String> zeroSeparatedPaths(byte[] data) {
+        List<String> result = new ArrayList<String>();
+        int start = 0;
+        for (int i = 0; i <= data.length; i++) {
+            if (i != data.length && data[i] != 0) continue;
+            if (i > start) result.add(new String(data, start, i - start, StandardCharsets.UTF_8));
+            start = i + 1;
+        }
+        return result;
+    }
+
+    private static void ensureMergeFileSize(Path file, String path) throws IOException {
+        long limit = 16L * 1024L * 1024L;
+        if (Files.size(file) > limit) throw new IOException("文件过大，不能在冲突编辑器中合入（最大 16 MB）: " + path);
+    }
+
+    private static String readLimitedText(Path file, long limit) throws IOException {
+        long size = Files.size(file);
+        int count = (int) Math.min(size, limit);
+        byte[] data = new byte[count];
+        int offset = 0;
+        try (java.io.InputStream input = Files.newInputStream(file)) {
+            while (offset < data.length) {
+                int read = input.read(data, offset, data.length - offset);
+                if (read < 0) break;
+                offset += read;
+            }
+        }
+        String text = new String(data, 0, offset, StandardCharsets.UTF_8);
+        return size > limit ? text + "\n\n[Diff 过大，仅显示前 4 MB]" : text;
+    }
+
+    private static void removeEmptyParents(Path root, Path directory) throws IOException {
+        Path normalizedRoot = root.toAbsolutePath().normalize();
+        Path current = directory == null ? null : directory.toAbsolutePath().normalize();
+        while (current != null && !current.equals(normalizedRoot) && current.startsWith(normalizedRoot)) {
+            try (java.nio.file.DirectoryStream<Path> children = Files.newDirectoryStream(current)) {
+                if (children.iterator().hasNext()) break;
+            }
+            Files.deleteIfExists(current);
+            current = current.getParent();
+        }
+    }
+
+    private void persistState() throws IOException {
+        if (migration != null) migration.saveWorkspaceState();
     }
 
     private void backup(BranchWorktree branch, Path path) throws IOException {
@@ -494,7 +665,7 @@ public final class BranchEditorService {
                 safeName(branch.getRef().getType().name() + "-" + branch.getRef().getName()));
         Path relative = branch.getPath().relativize(path);
         Path destination = root.resolve(relative.toString());
-        if (Files.exists(destination)) return;
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) && Files.exists(destination)) return;
         if (Files.isDirectory(path)) {
             try (java.util.stream.Stream<Path> stream = Files.walk(path)) {
                 try {
@@ -504,7 +675,7 @@ public final class BranchEditorService {
                             if (Files.isDirectory(source, LinkOption.NOFOLLOW_LINKS)) Files.createDirectories(target);
                             else {
                                 Files.createDirectories(target.getParent());
-                                Files.copy(source, target, StandardCopyOption.COPY_ATTRIBUTES);
+                                if (!Files.exists(target)) Files.copy(source, target, StandardCopyOption.COPY_ATTRIBUTES);
                             }
                         } catch (IOException e) {
                             throw new BackupRuntimeException(e);

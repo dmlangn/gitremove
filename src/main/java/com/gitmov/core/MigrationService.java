@@ -1,7 +1,9 @@
 package com.gitmov.core;
 
 import com.gitmov.model.BranchWorktree;
+import com.gitmov.model.AuthConfig;
 import com.gitmov.model.GitResult;
+import com.gitmov.model.GitBytesResult;
 import com.gitmov.model.MigrationConfig;
 import com.gitmov.model.MigrationReport;
 import com.gitmov.model.RefInfo;
@@ -21,6 +23,7 @@ import java.util.Map;
 public final class MigrationService implements AutoCloseable {
     private final GitCommandRunner runner;
     private final WorkspaceManager workspaceManager;
+    private final WorkspaceStateStore stateStore = new WorkspaceStateStore();
     private final MigrationReport report = new MigrationReport();
     private final Map<String, BranchWorktree> refs = new LinkedHashMap<String, BranchWorktree>();
     private MigrationEventListener listener;
@@ -50,7 +53,13 @@ public final class MigrationService implements AutoCloseable {
     public CredentialContext getSourceCredentials() { return sourceCredentials; }
     public CredentialContext getTargetCredentials() { return targetCredentials; }
     public MigrationConfig getConfig() { return config; }
-    public void clearReportEvents() { report.clearEvents(); }
+    public void clearReportEvents() { report.clearEvents(); saveWorkspaceStateQuietly(); }
+
+    public synchronized void saveWorkspaceState() throws IOException {
+        if (runRoot != null && config != null) {
+            stateStore.save(runRoot, config, refs.values(), report.getEvents());
+        }
+    }
 
     public synchronized void prepare(MigrationConfig config) throws IOException {
         closeCredentials();
@@ -95,6 +104,176 @@ public final class MigrationService implements AutoCloseable {
             refs.put(key(ref), state);
         }
         log("发现 " + refs.size() + " 个分支/标签");
+        saveWorkspaceState();
+    }
+
+    public WorkspaceStateStore.StoredConfig inspectWorkspace(Path runDirectory) throws IOException {
+        Path root = runDirectory.toAbsolutePath().normalize();
+        if (java.nio.file.Files.isRegularFile(root.resolve(WorkspaceStateStore.FILE_NAME))) {
+            return stateStore.load(root).getConfig();
+        }
+        Path mirror = root.resolve("mirror.git");
+        if (!java.nio.file.Files.isDirectory(mirror)) throw new IOException("所选目录缺少 mirror.git: " + root);
+        GitResult target = runner.run(java.util.Arrays.asList("--git-dir", mirror.toString(),
+                "remote", "get-url", "target"), null, null);
+        if (!target.isSuccess()) throw new IOException("旧版工作空间缺少目标远程地址: " + target.combinedOutput());
+        GitResult origin = runner.run(java.util.Arrays.asList("--git-dir", mirror.toString(),
+                "remote", "get-url", "origin"), null, null);
+        String source = origin.isSuccess() ? origin.getStdout().trim() : "";
+        boolean sourceUrl = source.startsWith("http://") || source.startsWith("https://");
+        return new WorkspaceStateStore.StoredConfig(sourceUrl ? SourceMode.URL : SourceMode.LOCAL_MIRROR,
+                sourceUrl ? source : "", sourceUrl || source.isEmpty() ? null : Paths.get(source),
+                target.getStdout().trim(), "", "", root.getParent() == null ? null : root.getParent().toString());
+    }
+
+    public synchronized void restore(Path runDirectory, AuthConfig sourceAuth, AuthConfig targetAuth,
+                                     String authorName, String authorEmail) throws IOException {
+        closeCredentials();
+        Path root = runDirectory == null ? null : runDirectory.toAbsolutePath().normalize();
+        if (root == null) throw new IOException("请选择之前生成的 run-* 工作空间目录");
+        boolean legacy = !java.nio.file.Files.isRegularFile(root.resolve(WorkspaceStateStore.FILE_NAME));
+        WorkspaceStateStore.LoadedState loaded;
+        if (legacy) {
+            workspaceManager.attachRunDirectory(root);
+            loaded = recoverLegacyState(root, inspectWorkspace(root));
+        } else {
+            loaded = stateStore.load(root);
+        }
+        WorkspaceStateStore.StoredConfig stored = loaded.getConfig();
+        String target = GitUrlParser.normalize(stored.getTargetUrl());
+        String restoredAuthor = authorName == null || authorName.trim().isEmpty() ? stored.getAuthorName() : authorName.trim();
+        String restoredEmail = authorEmail == null || authorEmail.trim().isEmpty() ? stored.getAuthorEmail() : authorEmail.trim();
+        this.config = new MigrationConfig(stored.getSourceMode(), stored.getSourceUrl(), stored.getSourceMirror(),
+                target, sourceAuth, targetAuth, restoredAuthor, restoredEmail, root.getParent());
+        try {
+            targetCredentials = new CredentialContext(targetAuth);
+            if (sourceAuth != null) sourceCredentials = new CredentialContext(sourceAuth);
+        } catch (IOException e) {
+            closeCredentials();
+            throw e;
+        }
+        GitResult version = runner.run(Collections.singletonList("--version"), null, null);
+        if (!version.isSuccess()) throw new IOException("Git 不可用: " + version.getStderr());
+        if (!legacy) workspaceManager.attachRunDirectory(root);
+        runRoot = root;
+        GitResult remote = runner.run(java.util.Arrays.asList("--git-dir", workspaceManager.getMirror().toString(),
+                "remote", "get-url", "target"), null, null);
+        if (remote.isSuccess()) {
+            requireSuccess(runner.run(java.util.Arrays.asList("--git-dir", workspaceManager.getMirror().toString(),
+                    "remote", "set-url", "target", target), null, null), "更新目标远程仓库失败");
+        } else {
+            requireSuccess(runner.run(java.util.Arrays.asList("--git-dir", workspaceManager.getMirror().toString(),
+                    "remote", "add", "target", target), null, null), "恢复目标远程仓库失败");
+        }
+        requireSuccess(runner.run(java.util.Arrays.asList("ls-remote", target), null, targetCredentials), "无法访问目标仓库");
+        refs.clear();
+        for (BranchWorktree ref : loaded.getRefs()) {
+            refs.put(key(ref.getRef()), ref);
+            if (ref.getPath() != null) workspaceManager.registerWorktree(ref);
+        }
+        report.restoreEvents(loaded.getEvents());
+        log((legacy ? "已从旧版目录重建并恢复工作空间: " : "已恢复工作空间: ") + root
+                + "，引用 " + refs.size() + " 个；认证信息使用当前界面输入且未从磁盘读取");
+        saveWorkspaceState();
+    }
+
+    private WorkspaceStateStore.LoadedState recoverLegacyState(Path root,
+                                                                WorkspaceStateStore.StoredConfig stored) throws IOException {
+        GitResult refsResult = runner.run(java.util.Arrays.asList("--git-dir", workspaceManager.getMirror().toString(),
+                "for-each-ref", "--format=%(objectname) %(refname)", "refs/heads", "refs/tags"), null, null);
+        requireSuccess(refsResult, "读取旧版工作空间引用失败");
+        List<BranchWorktree> recovered = new ArrayList<BranchWorktree>();
+        for (RefInfo currentRef : RefParser.localRefs(refsResult.getStdout())) {
+            Path worktree = workspaceManager.expectedWorktreePath(currentRef);
+            String original = recoverOriginalCommit(currentRef, worktree);
+            RefInfo restoredInfo = new RefInfo(currentRef.getName(), original == null ? currentRef.getObjectId() : original,
+                    currentRef.getType());
+            BranchWorktree state = new BranchWorktree(restoredInfo, java.nio.file.Files.isDirectory(worktree) ? worktree : null);
+            state.restoreOriginalCommit(original == null ? currentRef.getObjectId() : original);
+            if (state.getPath() != null) {
+                recoverCommittedChanges(root, state);
+                recoverPendingChanges(state);
+                if (!state.getToolWorkingSnapshots().isEmpty()) state.setStatus(RefStatus.MODIFIED_PENDING_COMMIT);
+                else if (!state.getToolFileChanges().isEmpty()) state.setStatus(RefStatus.COMMITTED_PENDING_RETRY);
+            }
+            recovered.add(state);
+        }
+        return new WorkspaceStateStore.LoadedState(stored, recovered,
+                java.util.Collections.singletonList("从旧版工作空间重建状态；旧版未保存的尝试次数和拒绝原文无法恢复"));
+    }
+
+    private String recoverOriginalCommit(RefInfo ref, Path worktree) {
+        if (java.nio.file.Files.isDirectory(worktree) && ref.getType() == RefInfo.Type.BRANCH) {
+            GitResult reflog = runner.run(java.util.Arrays.asList("-C", worktree.toString(), "reflog", "show",
+                    "--format=%H%x09%gs", "--reverse", ref.fullRef()), null, null);
+            if (reflog.isSuccess() && !reflog.getStdout().trim().isEmpty()) {
+                String firstLine = reflog.getStdout().trim().split("\\r?\\n")[0];
+                String[] fields = firstLine.split("\\t", 2);
+                if (fields.length > 1 && !fields[1].toLowerCase().startsWith("commit")) return fields[0];
+                String firstToolCommit = fields[0];
+                GitResult parent = runner.run(java.util.Arrays.asList("-C", worktree.toString(), "rev-parse",
+                        firstToolCommit + "^"), null, null);
+                if (parent.isSuccess()) return parent.getStdout().trim();
+            }
+        }
+        return ref.getObjectId();
+    }
+
+    private void recoverPendingChanges(BranchWorktree state) throws IOException {
+        GitBytesResult names = runner.runBytes(java.util.Arrays.asList("-C", state.getPath().toString(),
+                "diff", "--name-only", "-z", "HEAD", "--"), null, null);
+        if (!names.isSuccess()) throw new IOException("读取旧版工作区待提交文件失败: " + names.getStderr());
+        for (String path : zeroSeparated(names.getStdout())) {
+            Path file = state.getPath().resolve(path).normalize();
+            if (java.nio.file.Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && !java.nio.file.Files.isSymbolicLink(file)) state.recordToolWorkingFile(path, file);
+            else state.recordToolWorkingDeletion(path);
+        }
+    }
+
+    private void recoverCommittedChanges(Path root, BranchWorktree state) throws IOException {
+        Path backupRoot = root.resolve("backups").resolve(legacyBackupName(
+                state.getRef().getType().name() + "-" + state.getRef().getName()));
+        if (!java.nio.file.Files.isDirectory(backupRoot)) return;
+        try (java.util.stream.Stream<Path> stream = java.nio.file.Files.walk(backupRoot)) {
+            java.util.Iterator<Path> iterator = stream.iterator();
+            while (iterator.hasNext()) {
+                Path backup = iterator.next();
+                if (!java.nio.file.Files.isRegularFile(backup, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                        || java.nio.file.Files.isSymbolicLink(backup)) continue;
+                String path = backupRoot.relativize(backup).toString().replace('\\', '/');
+                GitResult base = runner.run(java.util.Arrays.asList("-C", state.getPath().toString(),
+                        "hash-object", "-w", "--", backup.toString()), null, null);
+                if (!base.isSuccess()) throw new IOException("恢复备份文件对象失败 " + path + ": " + base.combinedOutput());
+                GitResult current = runner.run(java.util.Arrays.asList("-C", state.getPath().toString(),
+                        "ls-tree", "HEAD", "--", ":(literal)" + path), null, null);
+                if (!current.isSuccess()) throw new IOException("读取恢复文件元数据失败 " + path + ": " + current.combinedOutput());
+                String objectId = null;
+                String mode = null;
+                String line = current.getStdout().trim();
+                int tab = line.indexOf('\t');
+                if (tab > 0) {
+                    String[] fields = line.substring(0, tab).split(" ");
+                    if (fields.length >= 3) { mode = fields[0]; objectId = fields[2]; }
+                }
+                state.recordToolFileChange(path, base.getStdout().trim(), "100644", objectId, mode);
+            }
+        }
+    }
+
+    private static List<String> zeroSeparated(byte[] data) {
+        List<String> result = new ArrayList<String>();
+        int start = 0;
+        for (int i = 0; i <= data.length; i++) {
+            if (i != data.length && data[i] != 0) continue;
+            if (i > start) result.add(new String(data, start, i - start, java.nio.charset.StandardCharsets.UTF_8));
+            start = i + 1;
+        }
+        return result;
+    }
+
+    private static String legacyBackupName(String value) {
+        return value.replaceAll("[^a-zA-Z0-9._-]", "_");
     }
 
     private void validateLocalMirror(Path mirror) throws IOException {
@@ -130,6 +309,7 @@ public final class MigrationService implements AutoCloseable {
         }
         BranchWorktree actual = workspaceManager.ensureWorktree(ref.getRef(), null);
         ref.setPath(actual.getPath());
+        saveWorkspaceState();
         return ref;
     }
 
@@ -287,7 +467,16 @@ public final class MigrationService implements AutoCloseable {
 
     private void update(BranchWorktree ref) {
         report.addEvent(ref.getRef().getType() + " " + ref.getRef().getName() + " -> " + ref.getStatus().getLabel());
+        saveWorkspaceStateQuietly();
         if (listener != null) listener.onRefUpdated(ref);
+    }
+
+    private void saveWorkspaceStateQuietly() {
+        try { saveWorkspaceState(); }
+        catch (IOException e) {
+            report.addEvent("保存工作空间状态失败: " + e.getMessage());
+            if (listener != null) listener.onError("保存工作空间状态失败", e);
+        }
     }
 
     private void log(String message) {

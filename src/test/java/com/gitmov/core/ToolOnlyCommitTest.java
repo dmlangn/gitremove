@@ -12,6 +12,36 @@ import java.util.Arrays;
 import static org.junit.Assert.*;
 
 public class ToolOnlyCommitTest {
+    @Test public void commitsManyMegabytesUsingMetadataOnlySnapshots() throws Exception {
+        Path root = Files.createTempDirectory("gitmov-large-commit-");
+        try {
+            Path repo = root.resolve("repo"); Files.createDirectories(repo);
+            GitCommandRunner git = new GitCommandRunner();
+            assertTrue(git.run(Arrays.asList("init", "-b", "main"), repo, null).isSuccess());
+            assertTrue(git.run(Arrays.asList("config", "user.name", "Test"), repo, null).isSuccess());
+            assertTrue(git.run(Arrays.asList("config", "user.email", "test@example.invalid"), repo, null).isSuccess());
+            byte[] contents = new byte[1024 * 1024];
+            java.util.Arrays.fill(contents, (byte) 'A');
+            for (int i = 0; i < 24; i++) Files.write(repo.resolve("large-" + i + ".bin"), contents);
+            assertTrue(git.run(Arrays.asList("add", "."), repo, null).isSuccess());
+            assertTrue(git.run(Arrays.asList("commit", "-m", "initial"), repo, null).isSuccess());
+            String original = git.run(Arrays.asList("rev-parse", "HEAD"), repo, null).getStdout().trim();
+            java.util.Arrays.fill(contents, (byte) 'B');
+            BranchWorktree branch = new BranchWorktree(new RefInfo("main", original, RefInfo.Type.BRANCH), repo);
+            branch.setOriginalCommit(original);
+            for (int i = 0; i < 24; i++) {
+                String path = "large-" + i + ".bin";
+                Files.write(repo.resolve(path), contents);
+                branch.recordToolWorkingFile(path, repo.resolve(path));
+            }
+            assertEquals(24, branch.getToolWorkingSnapshots().size());
+            assertEquals(1024L * 1024L, branch.getToolWorkingSnapshots().get("large-0.bin").getSize());
+            new BranchEditorService(git, new MigrationService()).commit(branch, "large repair", "Test", "test@example.invalid");
+            assertEquals(24, branch.getToolFileChanges().size());
+            assertTrue(branch.getToolWorkingSnapshots().isEmpty());
+        } finally { delete(root); }
+    }
+
     @Test public void commitsOnlyTheSnapshotRecordedByTheEditorTool() throws Exception {
         Path root = Files.createTempDirectory("gitmov-tool-commit-");
         try {
@@ -80,7 +110,9 @@ public class ToolOnlyCommitTest {
             }
             assertEquals(initial, git.run(Arrays.asList("rev-parse", "HEAD"), repo, null).getStdout().trim());
             assertEquals(Arrays.asList("file.txt"), branch.getToolModifiedFiles());
-            assertArrayEquals(saved, branch.getToolWorkingSnapshots().get("file.txt"));
+            assertEquals(saved.length, branch.getToolWorkingSnapshots().get("file.txt").getSize());
+            assertEquals(com.gitmov.model.BranchWorktree.ChangeOperation.MODIFY,
+                    branch.getToolWorkingSnapshots().get("file.txt").getOperation());
         } finally { delete(root); }
     }
 
@@ -104,7 +136,7 @@ public class ToolOnlyCommitTest {
             try {
                 new BranchEditorService(git, new MigrationService()).commit(branch, "repair", "Test", "test@example.invalid",
                         (message, completed, total, cancellable) -> {
-                            if ("批量读取原始版本文件".equals(message)) Thread.currentThread().interrupt();
+                            if ("读取原始版本文件元数据".equals(message)) Thread.currentThread().interrupt();
                         });
                 fail("expected cancellation to stop commit");
             } catch (java.io.IOException expected) {
@@ -115,7 +147,7 @@ public class ToolOnlyCommitTest {
             }
             assertEquals(initial, git.run(Arrays.asList("rev-parse", "HEAD"), repo, null).getStdout().trim());
             assertEquals(Arrays.asList("file.txt"), branch.getToolModifiedFiles());
-            assertArrayEquals(saved, branch.getToolWorkingSnapshots().get("file.txt"));
+            assertEquals(saved.length, branch.getToolWorkingSnapshots().get("file.txt").getSize());
         } finally { delete(root); }
     }
 

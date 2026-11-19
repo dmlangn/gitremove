@@ -5,6 +5,7 @@ import com.gitmov.core.GitCommandRunner;
 import com.gitmov.core.GitUrlParser;
 import com.gitmov.core.MigrationEventListener;
 import com.gitmov.core.MigrationService;
+import com.gitmov.core.WorkspaceStateStore;
 import com.gitmov.model.AuthConfig;
 import com.gitmov.model.BranchWorktree;
 import com.gitmov.model.GitResult;
@@ -105,6 +106,7 @@ public final class MainFrame extends JFrame implements MigrationEventListener {
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT));
         JButton check = new JButton("检查连接");
         JButton prepare = new JButton("准备镜像");
+        JButton restore = new JButton("恢复工作空间");
         JButton migrate = new JButton("开始迁移");
         JButton retry = new JButton("重试选中");
         JButton edit = new JButton("编辑引用");
@@ -114,7 +116,7 @@ public final class MainFrame extends JFrame implements MigrationEventListener {
         JButton export = new JButton("导出报告");
         JButton clearLog = new JButton("清空日志");
         JButton cleanup = new JButton("清理工作区");
-        actions.add(check); actions.add(prepare); actions.add(migrate); actions.add(retry);
+        actions.add(check); actions.add(prepare); actions.add(restore); actions.add(migrate); actions.add(retry);
         actions.add(edit); actions.add(new JLabel("当前引用:")); actions.add(currentRef);
         actions.add(viewChanges); actions.add(mergeFrom); actions.add(mergeTo);
         actions.add(export); actions.add(clearLog); actions.add(cleanup);
@@ -122,6 +124,7 @@ public final class MainFrame extends JFrame implements MigrationEventListener {
 
         check.addActionListener(e -> checkConnection());
         prepare.addActionListener(e -> prepare());
+        restore.addActionListener(e -> restoreWorkspace());
         migrate.addActionListener(e -> migrate());
         retry.addActionListener(e -> retrySelected());
         edit.addActionListener(e -> editSelected());
@@ -281,6 +284,44 @@ public final class MainFrame extends JFrame implements MigrationEventListener {
         } catch (Exception e) { showError(e); }
     }
 
+    private void restoreWorkspace() {
+        JFileChooser chooser = new JFileChooser(workspace.getText());
+        chooser.setDialogTitle("选择之前生成的 run-* 工作空间目录");
+        chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return;
+        final Path runDirectory = chooser.getSelectedFile().toPath().toAbsolutePath().normalize();
+        try {
+            WorkspaceStateStore.StoredConfig stored;
+            try (MigrationService inspector = new MigrationService()) {
+                stored = inspector.inspectWorkspace(runDirectory);
+            }
+            if (stored.getSourceMode() == MigrationConfig.SourceMode.LOCAL_MIRROR) {
+                sourceMirrorMode.doClick();
+                sourceMirrorPath.setText(stored.getSourceMirror() == null ? "" : stored.getSourceMirror().toString());
+            } else {
+                sourceUrlMode.doClick();
+                sourceUrl.setText(stored.getSourceUrl());
+            }
+            targetUrl.setText(stored.getTargetUrl());
+            if (!stored.getAuthorName().isEmpty()) authorName.setText(stored.getAuthorName());
+            if (!stored.getAuthorEmail().isEmpty()) authorEmail.setText(stored.getAuthorEmail());
+            if (runDirectory.getParent() != null) workspace.setText(runDirectory.getParent().toString());
+            final AuthConfig source = sourceAuth.getOptionalAuthConfig();
+            final AuthConfig target = targetAuth.getAuthConfig();
+            if (migration != null) migration.close();
+            migration = new MigrationService();
+            migration.setListener(this);
+            runAsync("恢复工作空间", () -> migration.restore(runDirectory, source, target,
+                    authorName.getText(), authorEmail.getText()), () -> {
+                tableModel.setRows(migration.getRefs().values());
+                populateCurrentRefs();
+                operationStatus.setText("已恢复: " + runDirectory.getFileName());
+            });
+        } catch (Exception e) {
+            showError(e);
+        }
+    }
+
     private void migrate() {
         if (migration == null) { showError(new IllegalStateException("请先准备镜像")); return; }
         runAsync("迁移引用", () -> migration.migrateAll(), () -> operationStatus.setText("迁移完成，可处理失败分支"));
@@ -357,43 +398,107 @@ public final class MainFrame extends JFrame implements MigrationEventListener {
             migration.ensureWorktree(source);
             migration.ensureWorktree(target);
             com.gitmov.core.BranchEditorService service = new com.gitmov.core.BranchEditorService(new GitCommandRunner(), migration);
-            for (String path : source.getToolCommittedFiles()) {
-                try {
-                    com.gitmov.core.BranchEditorService.MergePreview preview = service.previewMergeFile(target, source, path);
-                    if (preview == null) { skipped[0]++; continue; }
-                    mergeItems.add(new MergeItem(preview, preview.getMergedContent()));
-                } catch (Exception e) {
-                    appendLog("合入预览失败 " + path + ": " + e.getMessage());
-                    skipped[0]++;
-                }
+            List<com.gitmov.core.BranchEditorService.MergePreview> previews = service.previewMergeFiles(
+                    target, source, source.getToolCommittedFiles());
+            for (com.gitmov.core.BranchEditorService.MergePreview preview : previews) {
+                mergeItems.add(new MergeItem(preview, preview.getMergedContent()));
             }
+            skipped[0] = Math.max(0, source.getToolCommittedFiles().size() - previews.size());
+            appendLog("批量预览完成：" + previews.size() + " 个文件待应用，跳过 " + skipped[0]
+                    + " 个；目标与基线相同的文件已使用 Blob 快速路径");
         }, () -> {
-            com.gitmov.core.BranchEditorService service = new com.gitmov.core.BranchEditorService(new GitCommandRunner(), migration);
             List<MergeItem> conflicts = new ArrayList<MergeItem>();
-            for (MergeItem item : mergeItems) if (item.preview.hasConflict()) conflicts.add(item);
+            List<MergeItem> deleteConflicts = new ArrayList<MergeItem>();
+            for (MergeItem item : mergeItems) {
+                if (!item.preview.hasConflict()) continue;
+                if (item.preview.isDeletion()) {
+                    item.apply = false;
+                    deleteConflicts.add(item);
+                } else conflicts.add(item);
+            }
+            if (!deleteConflicts.isEmpty() && !showDeletionConflictWorkbench(deleteConflicts)) {
+                appendLog("删除冲突处理已取消，未写入目标工作区");
+                return;
+            }
             if (!conflicts.isEmpty() && !showMergeWorkbench(conflicts)) {
                 appendLog("文件级合入已取消，未写入目标工作区");
                 return;
             }
-            int applied = 0;
             int notApplied = skipped[0];
+            List<com.gitmov.core.BranchEditorService.MergePreview> applyPreviews = new ArrayList<com.gitmov.core.BranchEditorService.MergePreview>();
+            List<String> applyContents = new ArrayList<String>();
             for (MergeItem item : mergeItems) {
-                if (hasConflictMarkers(item.content)) {
+                if (!item.apply) {
+                    appendLog("按用户选择保留目标文件 " + item.preview.getPath());
+                    notApplied++;
+                    continue;
+                }
+                if (!item.preview.isDeletion() && hasConflictMarkers(item.content)) {
                     appendLog("冲突仍有未解决标记，跳过 " + item.preview.getPath());
                     notApplied++;
                     continue;
                 }
-                try {
-                    service.applyMerge(target, item.preview, item.content);
-                    applied++;
-                } catch (Exception e) {
-                    appendLog("合入写入失败 " + item.preview.getPath() + ": " + e.getMessage());
-                    notApplied++;
-                }
+                applyPreviews.add(item.preview);
+                applyContents.add(item.content);
             }
-            tableModel.fireTableDataChanged();
-            JOptionPane.showMessageDialog(this, "文件级合入完成：写入 " + applied + " 个文件，跳过 " + notApplied + " 个。\n目标仅标记为待提交，请检查 Diff 后再提交。", "合入修改", JOptionPane.INFORMATION_MESSAGE);
+            final int skippedCount = notApplied;
+            final int applyCount = applyPreviews.size();
+            if (applyCount == 0) {
+                JOptionPane.showMessageDialog(this, "文件级合入完成：写入 0 个文件，跳过 " + skippedCount + " 个。",
+                        "合入修改", JOptionPane.INFORMATION_MESSAGE);
+                return;
+            }
+            runAsync("应用文件级修改（" + applyCount + " 个文件）", () -> {
+                com.gitmov.core.BranchEditorService service = new com.gitmov.core.BranchEditorService(new GitCommandRunner(), migration);
+                service.applyMergeBatch(target, applyPreviews, applyContents);
+            }, () -> {
+                tableModel.fireTableDataChanged();
+                JOptionPane.showMessageDialog(this, "文件级合入完成：写入 " + applyCount + " 个文件，跳过 " + skippedCount
+                        + " 个。\n目标仅标记为待提交，请检查 Diff 后再提交。", "合入修改", JOptionPane.INFORMATION_MESSAGE);
+            });
         });
+    }
+
+    private boolean showDeletionConflictWorkbench(List<MergeItem> conflicts) {
+        final JDialog dialog = new JDialog(this, "批量解决删除冲突（" + conflicts.size() + " 个文件）",
+                JDialog.ModalityType.APPLICATION_MODAL);
+        dialog.setDefaultCloseOperation(JDialog.DISPOSE_ON_CLOSE);
+        dialog.setLayout(new BorderLayout(6, 6));
+        DefaultListModel<MergeItem> model = new DefaultListModel<MergeItem>();
+        for (MergeItem item : conflicts) model.addElement(item);
+        JList<MergeItem> files = new JList<MergeItem>(model);
+        files.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        files.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
+        dialog.add(new JScrollPane(files), BorderLayout.CENTER);
+        JLabel explanation = new JLabel("这些目标文件已不同于源修改前版本。逐项选择删除或保留；默认保留。", JLabel.LEFT);
+        JPanel top = new JPanel(new BorderLayout());
+        top.setBorder(BorderFactory.createEmptyBorder(8, 8, 0, 8));
+        top.add(explanation, BorderLayout.CENTER);
+        dialog.add(top, BorderLayout.NORTH);
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        JButton delete = new JButton("删除目标文件");
+        JButton keep = new JButton("保留目标文件");
+        JButton cancel = new JButton("取消全部");
+        JButton confirm = new JButton("确认处理");
+        buttons.add(delete); buttons.add(keep); buttons.add(cancel); buttons.add(confirm);
+        dialog.add(buttons, BorderLayout.SOUTH);
+        Runnable refresh = () -> {
+            files.repaint();
+            MergeItem item = files.getSelectedValue();
+            if (item != null) explanation.setText((item.apply ? "将删除: " : "将保留: ") + item.preview.getPath());
+        };
+        delete.addActionListener(e -> { MergeItem item = files.getSelectedValue(); if (item != null) { item.apply = true; refresh.run(); } });
+        keep.addActionListener(e -> { MergeItem item = files.getSelectedValue(); if (item != null) { item.apply = false; refresh.run(); } });
+        files.addListSelectionListener(e -> { if (!e.getValueIsAdjusting()) refresh.run(); });
+        final boolean[] approved = {false};
+        cancel.addActionListener(e -> dialog.dispose());
+        confirm.addActionListener(e -> { approved[0] = true; dialog.dispose(); });
+        dialog.getRootPane().setDefaultButton(confirm);
+        files.setSelectedIndex(0);
+        dialog.setSize(new Dimension(760, 500));
+        dialog.setLocationRelativeTo(this);
+        dialog.setVisible(true);
+        return approved[0];
     }
 
     private boolean showMergeWorkbench(List<MergeItem> conflicts) {
@@ -503,11 +608,15 @@ public final class MainFrame extends JFrame implements MigrationEventListener {
     private static final class MergeItem {
         private final com.gitmov.core.BranchEditorService.MergePreview preview;
         private String content;
+        private boolean apply = true;
         private MergeItem(com.gitmov.core.BranchEditorService.MergePreview preview, String content) {
             this.preview = preview;
             this.content = content == null ? "" : content;
         }
-        @Override public String toString() { return preview.getPath(); }
+        @Override public String toString() {
+            return preview.isDeletion() && preview.hasConflict()
+                    ? (apply ? "[删除] " : "[保留] ") + preview.getPath() : preview.getPath();
+        }
     }
     private boolean hasConflictMarkers(String content) {
         if (content == null) return false;
